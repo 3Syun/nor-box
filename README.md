@@ -708,5 +708,633 @@ A: 务必在析构函数或信号处理中调用 rknn_destroy()，否则需要�
 文档结束
 
 ---
-
+--------------------------------------------------------------
 该文档为开发团队提供了从架构到编码的完整参考，可根据项目进展持续更新。
+RK3576 嵌入式多模态 AI 分析盒 开发文档
+版本：2.0
+日期：2026-06-14
+适用范围：RK3576 平台，C++ 17，CMake 构建
+特性：本地摄像头（V4L2）采集 + RTSP 网络摄像头双模输入，AI 检测，跨模态检索，Web 实时预览与回放，本地录像存储
+
+---
+
+目录
+
+1. 项目概述
+2. 系统架构
+3. 硬件需求
+4. 软件依赖
+5. 工程结构
+6. 核心模块设计
+   · 6.1 视频接入与解码管线（V4L2 + RTSP 双源）
+   · 6.2 NPU 推理抽象层
+   · 6.3 目标检测与属性提取
+   · 6.4 CLIP 跨模态编码器
+   · 6.5 向量检索引擎
+   · 6.6 视觉语言模型（VLM）
+   · 6.7 事件数据库与元数据管理
+   · 6.8 Web 服务与 API（含 MJPEG 推流）
+   · 6.9 NPU 管理调度
+7. 多线程架构
+8. 配置文件说明
+9. 构建与部署
+10. 运行与测试
+11. 性能优化建议
+12. 常见问题与调试
+13. 附录
+
+---
+
+1. 项目概述
+
+本项目是一个基于瑞芯微 RK3576 平台的嵌入式多模态视频分析系统，面向 B 端安防与工业场景。系统可直接接入 本地 MIPI/USB 摄像头（V4L2） 或传统 RTSP 网络摄像头，实现 8 路视频的实时目标检测、属性提取、跨模态检索（以文搜图/以图搜图），并利用轻量级视觉语言模型（VLM）生成事件描述和自然语言查询结果。系统完全本地运行，提供 Web 界面与 RESTful API，浏览器可直接观看各摄像头的实时预览画面（MJPEG 流）及历史录像回放。
+
+核心功能：
+
+· 支持 V4L2 本地摄像头（MIPI CSI/USB）与 RTSP 网络摄像头 双模输入，可混合配置
+· 8 路 H.265/H.264 RTSP 流硬解码，或 V4L2 直接采集；7 天循环录像存储
+· 基于 YOLOv8n 的实时人/车/物检测与属性提取（颜色、背包等）
+· CLIP 模型驱动的文本/图片跨模态视频片段检索
+· MiniCPM-V-2 VLM 实现复杂语义理解与事件描述生成
+· 本地 SQLite 事件存储 + Faiss 向量索引
+· 内置 Web 管理界面，支持 MJPEG 实时预览、历史事件搜索与视频回放
+· 开放 RESTful API 供上级平台集成
+
+---
+
+2. 系统架构
+
+```text
+┌──────────────────────────────────────────────────────────────────┐
+│                      Web UI / REST API (Crow)                    │
+├──────────┬──────────┬──────────┬──────────┬──────────┬──────────┤
+│ MJPEG    │ 检索查询 │ 事件管理 │ VLM 问答 │ 录像回放 │ 系统状态 │
+│ 推流端点 │          │          │          │          │          │
+├──────────┴──────────┴──────────┴──────────┴──────────┴──────────┤
+│                      主调度与线程池                              │
+├───────┬───────┬───────┬───────┬───────┬───────┬───────┬─────────┤
+│Camera │Camera │Detect │VLM    │Retrie-│Event  │Web    │File     │
+│Thread │Thread │Thread │Thread │ver    │Log    │Thread │Cleaner  │
+│1..8   │Queues │(NPU)  │(NPU)  │Thread │Thread │       │Thread   │
+├───────┴───────┴───────┴───────┴───────┴───────┴───────┴─────────┤
+│                     NPU Manager (mutex)                          │
+├─────────────────────────────────────────────────────────────────┤
+│              RK3576 Hardware (NPU, MPP, ISP, V4L2)               │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+数据流说明：
+
+1. 每个摄像头线程通过 GStreamer 拉取 V4L2 设备或 RTSP 流，解码后通过 tee 元件分流为 AI 通路（抽帧送检测）和 预览通路（缩小尺寸送 Web）。
+2. 检测线程从 AI 队列取帧，调用 NPU 运行 YOLOv8n，生成检测目标。对每个目标裁剪 ROI、提取颜色属性、存储事件、计算 CLIP 图像特征并加入向量索引。
+3. 检索线程常驻 Faiss 索引，等待 Web 层发来的查询向量，返回 Top-K 结果。
+4. VLM 线程按需加载模型，处理复杂查询或事件描述，用完释放 NPU。
+5. Web 线程处理 HTTP 请求，提供 MJPEG 实时流（直接读取各摄像头的最新预览帧）、历史检索、事件查询、录像回放等。
+6. 文件清理线程定期删除过期录像和向量。
+
+---
+
+3. 硬件需求
+
+组件 规格
+主控芯片 Rockchip RK3576
+内存 ≥ 4 GB LPDDR4x
+存储 64 GB eMMC（系统）+ 256 GB NVMe SSD（录像与数据）
+网络 千兆以太网 x1，可选 Wi-Fi 5
+视频输入 MIPI CSI x1/x2 或 USB 3.0 Host（支持 UVC）
+显示 HDMI 2.0（调试用）
+音频 USB 麦克风或 I2S（可选）
+散热 主动散热风扇 + 散热片
+
+---
+
+4. 软件依赖
+
+4.1 板端系统
+
+· Debian 11 (Kernel 5.10) 或官方 Ubuntu 20.04
+· Rockchip MPP 库 (提供硬件编解码)
+· GStreamer 1.18+ 含 plugins-base/good/bad/ugly 及 rk 插件（gstreamer1.0-rockchip1）
+· OpenCV 4.5+ (C++ 接口，需开启 V4L2 支持)
+· Faiss 1.7+ (C++ 库)
+· SQLite3
+· Crow (或 cpp-httplib) – header-only HTTP 框架
+· NLohmann JSON – C++ JSON 解析
+· CMake 3.14+
+· g++ 9+ (C++17)
+
+4.2 PC 端（模型转换用）
+
+· Python 3.9
+· RKNN-Toolkit2 ≥ 2.0
+· ONNX, PyTorch (用于导出模型)
+
+---
+
+5. 工程结构
+
+```
+nvr-box/
+├── CMakeLists.txt
+├── 3rdparty/
+│   ├── rknn_api/               # RKNN C API 头文件和 so 文件
+│   ├── faiss/                  # 预编译 faiss 库
+│   ├── crow/                   # crow_all.h
+│   └── json/                   # json.hpp (nlohmann)
+├── include/
+│   ├── camera_pipeline.h
+│   ├── detector.h
+│   ├── clip_encoder.h
+│   ├── vlm.h
+│   ├── retriever.h
+│   ├── event_db.h
+│   ├── npu_manager.h
+│   └── web_server.h
+├── src/
+│   ├── main.cpp
+│   ├── camera_pipeline.cpp
+│   ├── detector.cpp
+│   ├── clip_encoder.cpp
+│   ├── vlm.cpp
+│   ├── retriever.cpp
+│   ├── event_db.cpp
+│   ├── npu_manager.cpp
+│   └── web_server.cpp
+├── models/
+│   ├── yolov8n.rknn
+│   ├── mobileclip_s2_img.rknn
+│   ├── mobileclip_s2_txt.rknn
+│   └── minicpm-v2.rknn
+├── config/
+│   └── config.json
+└── web/
+    ├── index.html
+    └── static/
+```
+
+---
+
+6. 核心模块设计
+
+6.1 视频接入与解码管线（V4L2 + RTSP 双源）
+
+类 CameraPipeline
+每个摄像头实例对应一个线程，支持两种输入源。内部通过 tee 元件分出两条路径：AI 检测路径（低帧率）和预览路径（缩略尺寸）。
+
+```cpp
+enum class CameraSource { RTSP, V4L2 };
+
+class CameraPipeline {
+public:
+    CameraPipeline(int cam_id, const std::string& source,
+                   CameraSource src_type,
+                   std::shared_ptr<FrameQueue> ai_queue,
+                   std::shared_ptr<PreviewFrameBuffer> preview_buffer);
+    void Start();
+    void Stop();
+private:
+    int cam_id_;
+    CameraSource source_type_;
+    std::string source_;  // RTSP URL 或 V4L2 设备路径
+    int width_ = 1280, height_ = 720, fps_ = 30;
+    int ai_fps_ = 3;
+
+    GstElement* pipeline_ = nullptr;
+    std::shared_ptr<FrameQueue> ai_queue_;
+    std::shared_ptr<PreviewFrameBuffer> preview_buffer_;
+
+    void buildPipeline();
+    static GstFlowReturn on_ai_sample(GstAppSink* sink, gpointer user_data);
+    static GstFlowReturn on_preview_sample(GstAppSink* sink, gpointer user_data);
+};
+```
+
+管线构造（核心实现）：
+
+```cpp
+void CameraPipeline::buildPipeline() {
+    std::string pipeline_str;
+    if (source_type_ == CameraSource::RTSP) {
+        pipeline_str =
+            "rtspsrc location=" + source_ + " latency=200 ! "
+            "rtph265depay ! h265parse ! mppvideodec ! videoconvert ! "
+            "tee name=t "
+            "t. ! queue ! videorate ! video/x-raw,framerate=" + 
+                std::to_string(ai_fps_) + "/1 ! appsink name=ai_sink "
+            "t. ! queue ! videoscale ! video/x-raw,width=640,height=360 ! "
+                "appsink name=preview_sink";
+    } else {  // V4L2
+        pipeline_str =
+            "v4l2src device=" + source_ + " ! "
+            "video/x-raw,width=" + std::to_string(width_) + 
+                ",height=" + std::to_string(height_) + 
+                ",framerate=" + std::to_string(fps_) + "/1 ! "
+            "tee name=t "
+            "t. ! queue ! videorate ! video/x-raw,framerate=" + 
+                std::to_string(ai_fps_) + "/1 ! appsink name=ai_sink "
+            "t. ! queue ! videoscale ! video/x-raw,width=640,height=360 ! "
+                "appsink name=preview_sink";
+    }
+    // 创建 pipeline，绑定回调...
+}
+```
+
+· AI 路径：使用 videorate 降帧到 3fps，减少 NPU 负载，保证实时性。
+· 预览路径：缩小到 640x360，节省 MJPEG 编码开销。
+· 录像存储（可选第三分支）：queue ! mpph264enc ! h264parse ! mp4mux ! filesink，按时分段存储。
+
+---
+
+6.2 NPU 推理抽象层
+
+类 RKNNInference 封装 RKNN C API，提供模型加载、卸载、同步推理接口。派生类实现具体的预处理和后处理。
+
+```cpp
+class RKNNInference {
+public:
+    explicit RKNNInference(const std::string& model_path);
+    virtual ~RKNNInference();
+    bool Init();
+    void Release();
+    int Run(const std::vector<rknn_input>& inputs,
+            std::vector<rknn_output>& outputs);
+protected:
+    rknn_context ctx_;
+    bool initialized_ = false;
+};
+```
+
+· Init() 调用 rknn_init()，查询 tensor 属性，分配输入输出内存。
+· 析构时 rknn_destroy()。
+· 模型路径从 config.json 读取。
+
+---
+
+6.3 目标检测与属性提取
+
+类 Detector（继承 RKNNInference）
+
+```cpp
+struct Detection {
+    cv::Rect box;
+    int class_id;      // 0:person, 1:car, 2:backpack...
+    float confidence;
+    std::string color; // "red", "black"...
+    bool has_hat;
+    bool has_backpack;
+};
+
+class Detector : public RKNNInference {
+public:
+    std::vector<Detection> Detect(const cv::Mat& bgr_frame);
+private:
+    cv::Mat Preprocess(const cv::Mat& frame);  // letterbox resize, BGR->RGB, /255
+    void Postprocess(const std::vector<float>& data,
+                     std::vector<Detection>& dets);
+    std::string ExtractDominantColor(const cv::Mat& roi);
+};
+```
+
+预处理：
+
+· 输入尺寸：640x640，letterbox 填充 114
+· 格式：BGR→RGB，归一化 [0,1]
+
+后处理：
+
+· 解析 YOLOv8n 输出 [1,84,8400]，NMS 阈值 0.45，置信度 0.25
+· 对每个 ROI 提取主色（HSV 直方图）
+
+---
+
+6.4 CLIP 跨模态编码器
+
+分为 图像编码器 和 文本编码器。
+
+```cpp
+class CLIPImageEncoder : public RKNNInference {
+public:
+    std::vector<float> Encode(const cv::Mat& image);  // BGR 输入
+};
+
+class CLIPTextEncoder : public RKNNInference {
+public:
+    std::vector<float> Encode(const std::string& text);
+};
+```
+
+预处理细节（MobileCLIP-S2）：
+
+· 图像：resize 224x224，BGR→RGB，mean/std 归一化
+· 文本：小写化，BPE 分词，序列长度 77
+· 输出向量 L2 归一化
+
+---
+
+6.5 向量检索引擎
+
+类 Retriever 维护 Faiss 内积索引（等价于余弦相似度），关联事件 ID。
+
+```cpp
+class Retriever {
+public:
+    Retriever(int dim = 256);
+    void Add(const std::vector<float>& embedding, int event_id);
+    std::vector<std::pair<int, float>> Search(const std::vector<float>& query,
+                                              int topk = 20);
+    void RemoveOlderThan(time_t timestamp);
+private:
+    faiss::IndexFlatIP index_;
+    faiss::IndexIDMap id_map_;
+    std::mutex mutex_;
+    std::unordered_map<int, time_t> time_map_;
+};
+```
+
+定期清理 7 天前的向量。
+
+---
+
+6.6 视觉语言模型（VLM）
+
+类 VLM（继承 RKNNInference）
+
+```cpp
+class VLM : public RKNNInference {
+public:
+    std::string Ask(const cv::Mat& image, const std::string& prompt);
+    void ResetContext();
+};
+```
+
+· 部署量化版 MiniCPM-V-2，支持图文多轮对话。
+· 每次推理耗时 1.2~1.8 秒，按需独占 NPU。
+
+---
+
+6.7 事件数据库与元数据管理
+
+类 EventDB 基于 SQLite3。
+
+表结构：
+
+```sql
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    camera_id INT NOT NULL,
+    start_time INTEGER NOT NULL,  -- unix 毫秒
+    end_time INTEGER,
+    class TEXT NOT NULL,
+    color TEXT,
+    attributes TEXT,              -- JSON
+    snapshot_path TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+接口：
+
+```cpp
+class EventDB {
+public:
+    int InsertEvent(...);
+    std::vector<Event> QueryByCameraTime(int cam_id, int64_t start, int64_t end);
+    std::vector<Event> QueryByID(const std::vector<int>& ids);
+    void DeleteOlderThan(time_t ts);
+};
+```
+
+---
+
+6.8 Web 服务与 API（含 MJPEG 推流）
+
+类 WebServer 使用 Crow 库实现 HTTP 服务，主要端点：
+
+方法 路径 功能
+GET /video_feed/<cam_id> MJPEG 实时视频流（浏览器可直插 <img>）
+POST /search 文本/图片跨模态检索
+GET /video/<cam>/<ts> 获取历史录像片段
+GET /events 分页查询最近事件
+GET /snapshot/<id> 获取事件截图
+POST /ask 对指定图像提问（VLM）
+GET /status 系统状态
+
+MJPEG 推流实现：
+Web 服务器维护一个全局的 latest_preview_frames 数组（每个摄像头一个 cv::Mat），由各 CameraPipeline 的预览回调更新。当浏览器请求 /video_feed/<id> 时，服务器循环读取该摄像头的当前帧，编码为 JPEG，以 multipart/x-mixed-replace 协议推送。
+
+关键代码片段：
+
+```cpp
+CROW_ROUTE(app, "/video_feed/<int:cam_id>")
+([&](const crow::request&, crow::response& res, int cam_id) {
+    res.set_header("Content-Type", "multipart/x-mixed-replace; boundary=frame");
+    res.write("--frame\r\n");
+    while (running) {
+        cv::Mat frame;
+        {
+            std::shared_lock lock(preview_mutex_);
+            if (cam_id < latest_preview_frames_.size())
+                frame = latest_preview_frames_[cam_id].clone();
+        }
+        if (!frame.empty()) {
+            std::vector<uchar> jpeg;
+            cv::imencode(".jpg", frame, jpeg);
+            res.write("Content-Type: image/jpeg\r\n");
+            res.write("Content-Length: " + std::to_string(jpeg.size()) + "\r\n\r\n");
+            res.write(std::string(reinterpret_cast<char*>(jpeg.data()), jpeg.size()));
+            res.write("\r\n--frame\r\n");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // 10fps
+    }
+    res.end();
+});
+```
+
+前端 HTML 示例：
+
+```html
+<img src="/video_feed/0" width="640" height="360">
+```
+
+---
+
+6.9 NPU 管理调度
+
+类 NPUManager（单例）
+全局互斥锁保证同一时间只有一个模型在 NPU 上运行。支持模型切换（卸载当前模型 → 加载新模型）。后期可探索多上下文特性以降低切换开销。
+
+```cpp
+class NPUManager {
+public:
+    static NPUManager& Instance();
+    bool LoadModel(const std::string& model_name, const std::string& path);
+    void UnloadModel();
+    void Lock();
+    void Unlock();
+};
+```
+
+---
+
+7. 多线程架构
+
+线程名称 数量 功能 主要数据交互
+CameraThread 每路1个 GStreamer 主循环，向 AI 队列推帧，更新预览帧缓冲 AI FrameQueue, PreviewFrameBuffer
+DetectThread 1个 从 AI 队列取帧，目标检测，特征编码，事件入库 EventDB, Retriever
+VLMManageThread 1个 监听 VLM 请求队列，按需加载模型并推理 请求队列
+WebThread 1个 处理 HTTP 请求，MJPEG 推流 检索器、事件DB、预览缓冲、录像文件
+CleanupThread 1个 定时清理过期录像和向量索引 文件系统、Retriever
+
+同步机制：
+
+· 帧队列使用 std::condition_variable + std::mutex 保护的有界队列。
+· 预览帧缓冲使用 std::shared_mutex（读多写少）。
+· NPU 操作通过 NPUManager::Lock() 全局互斥。
+
+---
+
+8. 配置文件说明
+
+config/config.json：
+
+```json
+{
+  "cameras": [
+    {
+      "id": 0,
+      "type": "v4l2",
+      "source": "/dev/video0",
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "ai_fps": 3
+    },
+    {
+      "id": 1,
+      "type": "rtsp",
+      "source": "rtsp://192.168.1.100/stream1",
+      "ai_fps": 3
+    }
+  ],
+  "storage": {
+    "video_path": "/mnt/ssd/video",
+    "snapshot_path": "/mnt/ssd/snapshots",
+    "retention_days": 7
+  },
+  "models": {
+    "detector": "models/yolov8n.rknn",
+    "clip_img": "models/mobileclip_s2_img.rknn",
+    "clip_txt": "models/mobileclip_s2_txt.rknn",
+    "vlm": "models/minicpm-v2.rknn"
+  },
+  "detection": {
+    "confidence_threshold": 0.25,
+    "nms_threshold": 0.45
+  },
+  "web": {
+    "port": 8080,
+    "static_dir": "web/"
+  },
+  "log_level": "info"
+}
+```
+
+---
+
+9. 构建与部署
+
+9.1 交叉编译环境搭建
+
+· 使用 Rockchip 提供的 aarch64-none-linux-gnu 工具链。
+· 准备好 RKNN API 头文件和 librknn_api.so，放入 3rdparty/rknn_api/。
+· 交叉编译 OpenCV、Faiss、SQLite3，指定 sysroot。
+
+9.2 CMake 构建
+
+```bash
+mkdir build && cd build
+cmake .. -DCMAKE_TOOLCHAIN_FILE=../cmake/toolchain.cmake -DCMAKE_BUILD_TYPE=Release
+make -j4
+```
+
+9.3 部署
+
+· 将可执行文件 nvrbox、config.json、models/、web/ 及依赖库拷贝至设备。
+· 创建 systemd 服务实现开机自启。
+
+---
+
+10. 运行与测试
+
+10.1 启动
+
+```bash
+./nvrbox config/config.json
+```
+
+10.2 功能验证
+
+· 在电脑浏览器访问 http://<rk3576_ip>:8080，应能看到各摄像头的实时画面（MJPEG）。
+· 使用搜索框输入“穿红色外套的人”，检查返回的检索结果。
+· 点击事件可回放对应录像片段。
+· 通过 /status 接口查看 NPU 利用率、磁盘空间等。
+
+---
+
+11. 性能优化建议
+
+· 零拷贝传输：尝试 DMA-BUF 共享 GStreamer 与 NPU 内存。
+· 模型量化：所有模型统一 INT8，使用监控校准数据集。
+· 预览帧编码：MJPEG 编码参数可调低质量（如 60），节省 CPU。
+· 检索预过滤：先用时间范围过滤再向量搜索。
+· NPU 多上下文：若 SDK 支持，可同时加载检测与 CLIP 模型，避免切换。
+
+---
+
+12. 常见问题与调试
+
+Q1: V4L2 采集报错“Cannot identify device '/dev/video0'”？
+A: 检查摄像头是否插入，v4l2-ctl --list-devices 查看设备名，修改配置文件中的 source。
+
+Q2: MJPEG 流在浏览器中不显示？
+A: 确认响应头 Content-Type: multipart/x-mixed-replace 正确；检查 Crow 是否支持流式写入，或改用 cpp-httplib。
+
+Q3: NPU 频繁切换导致检测丢帧？
+A: 调整 CLIP 编码策略，改为批量间隔编码（如每 30 帧编码一次），或使用多上下文（需 SDK 支持）。
+
+Q4: 录像文件过大？
+A: 调整 H.264 编码码率，或设置更低的关键帧间隔（1 秒），便于快速 seek。
+
+---
+
+13. 附录
+
+13.1 模型转换指南
+
+1. 导出 ONNX 模型（YOLOv8n.onnx 等）。
+2. 准备校准数据集（100~200 张监控图像）。
+3. 使用 RKNN-Toolkit2 转换：
+   ```python
+   from rknn.api import RKNN
+   rknn = RKNN()
+   rknn.load_onnx('yolov8n.onnx')
+   rknn.build(do_quantization=True, dataset='./dataset.txt')
+   rknn.export_rknn('yolov8n.rknn')
+   ```
+
+13.2 主要类接口速查
+
+参见各头文件 include/*.h。
+
+13.3 相关资源
+
+· RK3576 TRM
+· RKNN API 开发指南
+· GStreamer 应用开发手册
+· Faiss 官方文档
+· MiniCPM-V 项目地址
+
+---
+
+文档结束
+此版本已完整集成 V4L2 本地摄像头支持、MJPEG Web 推流功能，可直接用于嵌入式多模态 AI 分析盒产品的开发。
